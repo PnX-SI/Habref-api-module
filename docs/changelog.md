@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 1.0.1 (2026-12-02)
+
+**🐛 Corrections**
+
+- La commande `apply-v07` ne nécessite plus d'être superutilisateur PostgreSQL et s'arrête avant toute modification si des données orphelines subsistent (par @jacquesfize)
+
 ## 1.0.0 (2026-10-14)
 
 **🚀 Nouveautés**

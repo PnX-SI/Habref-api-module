@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.exc import IntegrityError
 
-from pypn_habref_api.commands.habref_v7 import table_files, base_url
+from pypn_habref_api.commands.habref_v7 import table_files, base_url, apply_v07
 from pypn_habref_api.commands.utils import apply_habref, import_habref
 from utils_flask_sqla.referential import collect_orphan_rows, export_orphans_to_csv
 from pypn_habref_api.env import db
@@ -267,3 +267,79 @@ class TestApplyHabref:
                 text("SELECT 1 FROM ref_habitats.habref WHERE cd_hab = :cd"),
                 {"cd": orphan_cd_hab},
             ).scalar()
+
+
+@pytest.mark.usefixtures("app")
+class TestApplyV07Command:
+    def test_orphans_abort_before_any_change(self, app, tmp_path, monkeypatch):
+        """apply-v07 s'arrête avec un message et le CSV des orphelins, sans rien modifier."""
+        monkeypatch.chdir(tmp_path)
+        orphan_cd_hab = next_cd_hab()
+        insert_fake_habitat("habref", orphan_cd_hab, "habitat encore utilisé")
+        add_habitat_to_new_list(orphan_cd_hab)
+        updated_cd_hab = db.session.execute(
+            text("SELECT MIN(cd_hab) FROM ref_habitats.habref")
+        ).scalar()
+
+        with tmp_tables():
+            fill_tmp_tables_from_current()
+            db.session.execute(
+                text("DELETE FROM ref_habitats.tmp_habref WHERE cd_hab = :cd"),
+                {"cd": orphan_cd_hab},
+            )
+            db.session.execute(
+                text(
+                    "UPDATE ref_habitats.tmp_habref SET lb_hab_fr = 'libellé modifié' "
+                    "WHERE cd_hab = :cd"
+                ),
+                {"cd": updated_cd_hab},
+            )
+            db.session.flush()
+
+            result = app.test_cli_runner().invoke(apply_v07)
+
+            assert result.exit_code == 1
+            assert "orpheline" in result.output
+            with open(tmp_path / "tmp/habref/orphans_habref.csv") as f:
+                rows = list(csv.DictReader(f))
+            assert [(r["table_name"], int(r["fk_value"])) for r in rows] == [
+                ("cor_list_habitat", orphan_cd_hab)
+            ]
+            assert (
+                db.session.execute(
+                    text("SELECT lb_hab_fr FROM ref_habitats.habref WHERE cd_hab = :cd"),
+                    {"cd": updated_cd_hab},
+                ).scalar()
+                != "libellé modifié"
+            )
+            existing = sa_inspect(db.session.connection()).get_table_names(schema="ref_habitats")
+            assert "tmp_habref" in existing
+
+    def test_without_orphans_applies_changes(self, app, tmp_path, monkeypatch):
+        """Sans orphelin, apply-v07 applique la nouvelle version."""
+        monkeypatch.chdir(tmp_path)
+        updated_cd_hab = db.session.execute(
+            text("SELECT MIN(cd_hab) FROM ref_habitats.habref")
+        ).scalar()
+
+        with tmp_tables():
+            fill_tmp_tables_from_current()
+            db.session.execute(
+                text(
+                    "UPDATE ref_habitats.tmp_habref SET lb_hab_fr = 'libellé modifié' "
+                    "WHERE cd_hab = :cd"
+                ),
+                {"cd": updated_cd_hab},
+            )
+            db.session.flush()
+
+            result = app.test_cli_runner().invoke(apply_v07)
+
+            assert result.exit_code == 0, result.output
+            assert (
+                db.session.execute(
+                    text("SELECT lb_hab_fr FROM ref_habitats.habref WHERE cd_hab = :cd"),
+                    {"cd": updated_cd_hab},
+                ).scalar()
+                == "libellé modifié"
+            )

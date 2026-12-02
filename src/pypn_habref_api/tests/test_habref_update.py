@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import inspect as sa_inspect, text
+from sqlalchemy.exc import IntegrityError
 
 from pypn_habref_api.commands.habref_v7 import table_files, base_url
 from pypn_habref_api.commands.utils import apply_habref, import_habref
@@ -47,6 +48,45 @@ def tmp_tables():
         for table in reversed(list(table_files.keys())):
             db.session.execute(text(f"DROP TABLE IF EXISTS ref_habitats.tmp_{table}"))
         db.session.flush()
+
+
+def fill_tmp_tables_from_current():
+    """Copie le contenu actuel de chaque table habref dans sa table tmp_*."""
+    for table in table_files:
+        db.session.execute(
+            text(f"INSERT INTO ref_habitats.tmp_{table} SELECT * FROM ref_habitats.{table}")
+        )
+    db.session.flush()
+
+
+def add_habitat_to_new_list(cd_hab):
+    """Ajoute cd_hab dans une nouvelle liste d'habitats (référence hors tables HABREF)."""
+    id_list = db.session.execute(
+        text(
+            "INSERT INTO ref_habitats.bib_list_habitat (list_name) "
+            "VALUES ('test_habref_update') RETURNING id_list"
+        )
+    ).scalar()
+    db.session.execute(
+        text("INSERT INTO ref_habitats.cor_list_habitat (id_list, cd_hab) VALUES (:id_list, :cd)"),
+        {"id_list": id_list, "cd": cd_hab},
+    )
+    db.session.flush()
+
+
+def insert_fake_habitat(table, cd_hab, label):
+    """Insère un habitat fictif, rattaché à une typologie existante, dans table."""
+    db.session.execute(
+        text(
+            f"INSERT INTO ref_habitats.{table} (cd_hab, fg_validite, cd_typo, lb_code, lb_hab_fr) "
+            "SELECT :cd, 'V', MIN(cd_typo), 'TEST', :label FROM ref_habitats.typoref"
+        ),
+        {"cd": cd_hab, "label": label},
+    )
+
+
+def next_cd_hab():
+    return db.session.execute(text("SELECT MAX(cd_hab) + 1 FROM ref_habitats.habref")).scalar()
 
 
 @pytest.mark.usefixtures("app")
@@ -100,18 +140,7 @@ class TestExportOrphans:
                 {"cd": orphan_cd_hab},
             )
 
-            db.session.execute(text("SET session_replication_role = 'replica'"))
-            db.session.execute(
-                text(
-                    "INSERT INTO ref_habitats.cor_list_habitat (id_cor_list, id_list, cd_hab) "
-                    "SELECT COALESCE(MAX(id_cor_list), 0) + 1, "
-                    "COALESCE((SELECT MIN(id_list) FROM ref_habitats.bib_list_habitat), 1), :cd "
-                    "FROM ref_habitats.cor_list_habitat"
-                ),
-                {"cd": orphan_cd_hab},
-            )
-            db.session.execute(text("SET session_replication_role = 'origin'"))
-            db.session.flush()
+            add_habitat_to_new_list(orphan_cd_hab)
 
             with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as f:
                 output_path = f.name
@@ -131,13 +160,6 @@ class TestExportOrphans:
                 assert any(int(r["fk_value"]) == orphan_cd_hab for r in rows)
             finally:
                 os.unlink(output_path)
-                db.session.execute(text("SET session_replication_role = 'replica'"))
-                db.session.execute(
-                    text("DELETE FROM ref_habitats.cor_list_habitat WHERE cd_hab = :cd"),
-                    {"cd": orphan_cd_hab},
-                )
-                db.session.execute(text("SET session_replication_role = 'origin'"))
-                db.session.flush()
 
 
 @pytest.mark.usefixtures("app")
@@ -151,14 +173,7 @@ class TestApplyHabref:
         ).scalar()
 
         with tmp_tables():
-            for table in table_files:
-                db.session.execute(
-                    text(
-                        f"INSERT INTO ref_habitats.tmp_{table} "
-                        f"SELECT * FROM ref_habitats.{table}"
-                    )
-                )
-            db.session.flush()
+            fill_tmp_tables_from_current()
 
             apply_habref(logger, table_files=table_files, schema="ref_habitats")
             db.session.flush()
@@ -172,3 +187,83 @@ class TestApplyHabref:
             existing = inspector.get_table_names(schema="ref_habitats")
             for table in table_files:
                 assert f"tmp_{table}" not in existing
+
+    def test_rows_updated_inserted_and_deleted(self):
+        """Les lignes modifiées sont mises à jour, les nouvelles ajoutées, les disparues supprimées."""
+        logger = logging.getLogger()
+
+        obsolete_cd_hab = next_cd_hab()
+        insert_fake_habitat("habref", obsolete_cd_hab, "habitat obsolète")
+        new_cd_hab = obsolete_cd_hab + 1
+        updated_cd_hab = db.session.execute(
+            text("SELECT MIN(cd_hab) FROM ref_habitats.habref")
+        ).scalar()
+        db.session.flush()
+
+        with tmp_tables():
+            fill_tmp_tables_from_current()
+            db.session.execute(
+                text("DELETE FROM ref_habitats.tmp_habref WHERE cd_hab = :cd"),
+                {"cd": obsolete_cd_hab},
+            )
+            insert_fake_habitat("tmp_habref", new_cd_hab, "nouvel habitat")
+            db.session.execute(
+                text(
+                    "UPDATE ref_habitats.tmp_habref SET lb_hab_fr = 'libellé modifié' WHERE cd_hab = :cd"
+                ),
+                {"cd": updated_cd_hab},
+            )
+            db.session.flush()
+
+            apply_habref(logger, table_files=table_files, schema="ref_habitats")
+            db.session.flush()
+
+        labels = dict(
+            db.session.execute(
+                text(
+                    "SELECT cd_hab, lb_hab_fr FROM ref_habitats.habref "
+                    "WHERE cd_hab IN (:obsolete, :new, :updated)"
+                ),
+                {"obsolete": obsolete_cd_hab, "new": new_cd_hab, "updated": updated_cd_hab},
+            ).all()
+        )
+        assert obsolete_cd_hab not in labels
+        assert labels[new_cd_hab] == "nouvel habitat"
+        assert labels[updated_cd_hab] == "libellé modifié"
+
+        autocomplete = (
+            db.session.execute(
+                text(
+                    "SELECT cd_hab FROM ref_habitats.autocomplete_habitat WHERE cd_hab IN (:obsolete, :new)"
+                ),
+                {"obsolete": obsolete_cd_hab, "new": new_cd_hab},
+            )
+            .scalars()
+            .all()
+        )
+        assert autocomplete == [new_cd_hab]
+
+    def test_referenced_row_blocks_apply(self):
+        """Un cd_hab absent de la nouvelle version mais encore utilisé fait échouer apply_habref."""
+        logger = logging.getLogger()
+
+        orphan_cd_hab = next_cd_hab()
+        insert_fake_habitat("habref", orphan_cd_hab, "habitat encore utilisé")
+        add_habitat_to_new_list(orphan_cd_hab)
+
+        with tmp_tables():
+            fill_tmp_tables_from_current()
+            db.session.execute(
+                text("DELETE FROM ref_habitats.tmp_habref WHERE cd_hab = :cd"),
+                {"cd": orphan_cd_hab},
+            )
+            db.session.flush()
+
+            with pytest.raises(IntegrityError, match="cor_list_habitat"):
+                with db.session.begin_nested():
+                    apply_habref(logger, table_files=table_files, schema="ref_habitats")
+
+            assert db.session.execute(
+                text("SELECT 1 FROM ref_habitats.habref WHERE cd_hab = :cd"),
+                {"cd": orphan_cd_hab},
+            ).scalar()

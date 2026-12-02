@@ -58,12 +58,12 @@ geonature habref apply-v07
 
 Cette commande :
 
-1. Désactive temporairement les contraintes de clés étrangères
-2. Vide toutes les tables du schéma `ref_habitats` (dans l'ordre inverse des dépendances)
-3. Recopie le contenu des tables temporaires `tmp_*` dans les tables de production
-4. Reconstruit la table `ref_habitats.autocomplete_habitat`
-5. Réactive les contraintes de clés étrangères
-6. Supprime les tables temporaires `tmp_*`
+1. Insère ou met à jour, table par table (tables parentes d'abord), les lignes des tables temporaires `tmp_*` dans les tables de production, en se basant sur leur clé primaire : les lignes modifiées sont mises à jour sur place, les nouvelles lignes sont ajoutées
+2. Supprime des tables de production (tables enfants d'abord) les lignes absentes de la nouvelle version
+3. Reconstruit la table `ref_habitats.autocomplete_habitat`
+4. Supprime les tables temporaires `tmp_*`
+
+Les contraintes de clés étrangères restent actives pendant toute l'opération : la commande ne nécessite donc pas d'être superutilisateur PostgreSQL, le propriétaire des tables du schéma `ref_habitats` suffit.
 
 > [!WARNING]
-> ⚠️ Si des données orphelines subsistent au moment du `apply-v07`, des erreurs de contraintes FK pourraient apparaître et la migration ne se feras pas. Assurez-vous que toutes les corrections ont bien été appliquées avant de lancer cette commande.
+> ⚠️ Si des données orphelines subsistent au moment du `apply-v07` (un habitat supprimé de HABREF mais encore utilisé, par exemple dans la Synthèse, Occtax, Occhab ou une liste d'habitats), la commande échoue sur une erreur de contrainte de clé étrangère indiquant la table concernée, et aucune modification n'est appliquée. Assurez-vous que toutes les corrections ont bien été appliquées avant de lancer cette commande.

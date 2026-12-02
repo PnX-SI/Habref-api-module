@@ -119,19 +119,46 @@ def import_habref(logger, table_files, schema, base_url, num_version, archive_na
 
 
 def apply_habref(logger, table_files, schema):
-    db.session.execute(sa_text("SET session_replication_role = 'replica'"))
+    """
+    Replace the content of the HABREF tables with the content of their tmp_* copies.
 
-    for table in reversed(list(table_files.keys())):
-        logger.info(f"Vidage de {table}…")
-        db.session.execute(sa_text(f"DELETE FROM {schema}.{table}"))
+    Foreign keys stay enforced (no superuser required): rows are upserted on their
+    primary key (parent tables first), then rows absent from the new version are
+    deleted (child tables first). A row still referenced by data outside HABREF
+    (synthese, occtax, occhab, habitat lists…) makes the deletion fail, and the whole
+    transaction is rolled back.
 
-    for table in table_files.keys():
-        logger.info(f"Remplissage de {table} depuis tmp_{table}…")
-        db.session.execute(
-            sa_text(f"INSERT INTO {schema}.{table} SELECT * FROM {schema}.tmp_{table}")
-        )
+    ``table_files`` must be ordered parents first.
+    """
+    inspector = sa_inspect(db.session.connection())
+
+    for table, config in table_files.items():
+        logger.info(f"Mise à jour de {table} depuis tmp_{table}…")
+        pk = config["unique_column"]
+        columns = [column["name"] for column in inspector.get_columns(table, schema=schema)]
+        updates = ", ".join(f"{column} = EXCLUDED.{column}" for column in columns if column != pk)
+        on_conflict = f"DO UPDATE SET {updates}" if updates else "DO NOTHING"
+        column_list = ", ".join(columns)
+        db.session.execute(sa_text(f"""
+            INSERT INTO {schema}.{table} ({column_list})
+            SELECT {column_list} FROM {schema}.tmp_{table}
+            ON CONFLICT ({pk}) {on_conflict}
+        """))
+
+    for table, config in reversed(list(table_files.items())):
+        logger.info(f"Suppression des lignes obsolètes de {table}…")
+        pk = config["unique_column"]
+        db.session.execute(sa_text(f"""
+            DELETE FROM {schema}.{table} old_row
+            WHERE NOT EXISTS (
+                SELECT 1 FROM {schema}.tmp_{table} new_row WHERE new_row.{pk} = old_row.{pk}
+            )
+        """))
 
     logger.info("Remplissage de autocomplete_habitat…")
+    # No foreign key references autocomplete_habitat: it can be emptied entirely.
+    # DELETE rather than TRUNCATE, which would lock the table (and the habitat
+    # autocomplete of the running application) until the end of the transaction.
     db.session.execute(sa_text(f"DELETE FROM {schema}.autocomplete_habitat"))
     db.session.execute(sa_text(f"""
         INSERT INTO {schema}.autocomplete_habitat
@@ -144,8 +171,6 @@ def apply_habref(logger, table_files, schema):
         FROM {schema}.habref h
         JOIN {schema}.typoref t ON t.cd_typo = h.cd_typo
     """))
-
-    db.session.execute(sa_text("SET session_replication_role = 'origin'"))
 
     for table in reversed(list(table_files.keys())):
         logger.info(f"Suppression de tmp_{table}…")

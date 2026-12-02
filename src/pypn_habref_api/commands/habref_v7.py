@@ -5,10 +5,10 @@ from pypn_habref_api.env import db
 import click
 from flask.cli import with_appcontext
 
-from utils_flask_sqla.referential import collect_orphan_rows, export_orphans_to_csv
-from .utils import import_habref, apply_habref
+from .utils import import_habref, apply_habref, detect_habref_orphans
 
 base_url = "https://geonature.fr/data/inpn/habitats/"
+orphans_csv_path = "tmp/habref/orphans_habref.csv"
 table_files = {
     "typoref": {
         "filename": "TYPOREF_70.csv",
@@ -197,25 +197,11 @@ def import_v07():
         archive_name="HABREF_70.zip",
     )
 
-    logger.info("Détection des données orphelines…")
-    all_orphans = []
-    for table, config in table_files.items():
-        logger.info(f"  Vérification de {table}…")
-        all_orphans.extend(
-            collect_orphan_rows(
-                ref_table=table,
-                new_ref_table=f"tmp_{table}",
-                pk_col=config["unique_column"],
-                db=db,
-                schema="ref_habitats",
-                exclude_tables=list(table_files.keys()),
-            )
-        )
-    nb = export_orphans_to_csv(all_orphans, "tmp/habref/orphans_habref.csv")
+    nb = detect_habref_orphans(
+        logger, table_files=table_files, schema="ref_habitats", output_path=orphans_csv_path
+    )
     if nb:
-        logger.warning(
-            f"{nb} valeur(s) orpheline(s) détectée(s), voir tmp/habref/orphans_habref.csv"
-        )
+        logger.warning(f"{nb} valeur(s) orpheline(s) détectée(s), voir {orphans_csv_path}")
     else:
         logger.info("Aucune donnée orpheline détectée.")
 
@@ -227,6 +213,17 @@ def import_v07():
 @with_appcontext
 def apply_v07():
     logger = logging.getLogger()
+
+    nb = detect_habref_orphans(
+        logger, table_files=table_files, schema="ref_habitats", output_path=orphans_csv_path
+    )
+    if nb:
+        raise click.ClickException(
+            f"{nb} valeur(s) orpheline(s) encore utilisée(s) dans vos données, "
+            f"voir {orphans_csv_path}. Corrigez-les avant de relancer apply-v07 : "
+            "aucune modification n'a été appliquée."
+        )
+    logger.info("Aucune donnée orpheline détectée.")
 
     apply_habref(logger, table_files=table_files, schema="ref_habitats")
 

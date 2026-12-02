@@ -12,6 +12,7 @@ from sqlalchemy.schema import (
 )
 
 from utils_flask_sqla.migrations.utils import open_remote_file
+from utils_flask_sqla.referential import collect_orphan_rows, export_orphans_to_csv
 
 from pypn_habref_api.env import db
 
@@ -116,6 +117,30 @@ def import_habref(logger, table_files, schema, base_url, num_version, archive_na
                     schema=schema,
                     db=db,
                 )
+
+
+def detect_habref_orphans(logger, table_files, schema, output_path):
+    """
+    List the values still used outside the HABREF tables (synthese, occtax, occhab,
+    habitat lists…) that are missing from the new version (tmp_* tables).
+
+    Orphans are exported to ``output_path``; returns their number.
+    """
+    logger.info("Détection des données orphelines…")
+    orphans = []
+    for table, config in table_files.items():
+        logger.info(f"  Vérification de {table}…")
+        orphans.extend(
+            collect_orphan_rows(
+                ref_table=table,
+                new_ref_table=f"tmp_{table}",
+                pk_col=config["unique_column"],
+                db=db,
+                schema=schema,
+                exclude_tables=list(table_files.keys()),
+            )
+        )
+    return export_orphans_to_csv(orphans, output_path)
 
 
 def apply_habref(logger, table_files, schema):
